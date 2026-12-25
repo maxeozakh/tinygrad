@@ -1,59 +1,39 @@
 name: slopkernels
 
+# Throwaway diagnostic: does Mock AMD (gfx1201) pass with a longer limit, and is the PR commit slower than master?
 on:
-  push:
-    branches:
-      - master
-  pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: slopkernels-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: slopkernels-${{ github.event_name }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  lint:
-    name: Lint & Typecheck
-    runs-on: ${{ github.repository == 'tinygrad/tinygrad' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.author_association == 'COLLABORATOR')) && 'turin' || 'ubuntu-24.04' }}
-    timeout-minutes: 5
-    defaults:
-      run:
-        shell: bash -e -o pipefail {0}
-    env:
-      PYTHONPATH: ${{ github.workspace }}
-    steps:
-    - name: Checkout Code
-      uses: actions/checkout@v6
-    - name: Set up Python
-      uses: actions/setup-python@v6
-      with:
-        python-version: '3.12'
-    - name: Install lint & typecheck tools
-      run: pip install -q ruff==0.16.4 mypy==2.3.1 numpy
-    - name: Lint & typecheck slopkernels
-      run: |
-        python3 -m ruff check slopkernels/ & P1=$!
-        python3 -m mypy slopkernels/__init__.py slopkernels/__main__.py slopkernels/bench.py slopkernels/src slopkernels/models slopkernels/specs & P2=$!
-        wait $P1 && wait $P2
-
   mock:
-    name: Mock AMD (${{ matrix.arch }})
-    runs-on: ${{ github.repository == 'tinygrad/tinygrad' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.author_association == 'COLLABORATOR')) && 'turin' || 'ubuntu-24.04' }}
+    name: Mock AMD (gfx1201) ${{ matrix.version.name }} attempt ${{ matrix.attempt }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        arch: ['gfx1100', 'gfx1201']
-    timeout-minutes: 5
+        version:
+        - name: master
+          sha: 79b30461a6f8147c81f5aaec4111b34385c04697
+        - name: ours
+          sha: 7fc58bdae5552637d102e7d02c33cf92e24c1868
+        attempt: [1, 2, 3]
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash -e -o pipefail {0}
     env:
-      DEV: MOCKKFD+AMD::${{ matrix.arch }}
+      DEV: MOCKKFD+AMD::gfx1201
       PARALLEL: "0"
       PYTHONPATH: ${{ github.workspace }}
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
+      with:
+        ref: ${{ matrix.version.sha }}
     - name: Set up Python
       uses: actions/setup-python@v6
       with:
@@ -71,37 +51,33 @@ jobs:
         printf '/opt/rocm/lib\n/opt/rocm/lib64\n' | sudo tee /etc/ld.so.conf.d/rocm.conf >/dev/null
         sudo ldconfig
         wait $PIP_PID
-    - name: Generate slopkernels UIRs & run tests
+    - name: Machine & versions
       run: |
+        echo "DIAG version=${{ matrix.version.name }} attempt=${{ matrix.attempt }} commit=$(git rev-parse HEAD)"
+        echo "DIAG nproc=$(nproc)"
+        echo "DIAG cpu=$(lscpu | sed -n 's/^Model name: *//p')"
+        lscpu
+        free -m
+        python3 --version
+        pip list 2>/dev/null | grep -i -E '^(pytest|pytest-xdist|execnet|numpy|gguf) '
+        dpkg-query -W comgr
+    - name: Generate slopkernels UIRs
+      run: |
+        START=$(date +%s.%N)
         DEV=NULL python3 -m slopkernels
-        python3 -m pytest slopkernels/test/ -n=auto -q --durations=10
-
-  bench:
-    name: Benchmarks (${{ matrix.runner }})
-    if: >-
-      (github.repository == 'tinygrad/tinygrad' || github.repository == 'geohot/tinygrad') &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'pull_request' &&
-        (github.event.pull_request.head.repo.full_name == github.repository ||
-         github.event.pull_request.author_association == 'OWNER' ||
-         github.event.pull_request.author_association == 'COLLABORATOR' ||
-         github.event.pull_request.author_association == 'MEMBER')))
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: ['7900xtx', '9070xt']
-    timeout-minutes: 5
-    defaults:
-      run:
-        shell: bash -e -o pipefail {0}
-    env:
-      DEV: AMD
-      PYTHONPATH: ${{ github.workspace }}
-    steps:
-    - name: Checkout Code
-      uses: actions/checkout@v6
-    - name: Setup (AMD)
-      run: AM_RESET=1 python3 -c 'from tinygrad import Device; Device[Device.DEFAULT]'
-    - name: Benchmark & verify LLM ops (GGUF GEMV, GGUF GEMM, MoE, Attention)
-      run: python3 -u -m slopkernels.bench --warmup 2 --iters 5
+        END=$(date +%s.%N)
+        echo "DIAG generation_seconds=$(echo "$END - $START" | bc)"
+    - name: Hash generated kernels
+      run: |
+        cd tinygrad/llm/kernels
+        echo "DIAG kernel_files=$(ls -1 *.uir | wc -l)"
+        sha256sum *.uir | sed 's/^/KERNELHASH /'
+        echo "DIAG kernels_combined=$(sha256sum *.uir | sha256sum | cut -d' ' -f1)"
+    - name: Run tests
+      run: |
+        START=$(date +%s.%N)
+        RC=0
+        python3 -m pytest slopkernels/test/ -n=auto -v --durations=0 || RC=$?
+        END=$(date +%s.%N)
+        echo "DIAG tests_seconds=$(echo "$END - $START" | bc) pytest_exit=$RC"
+        exit $RC
